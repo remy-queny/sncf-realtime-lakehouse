@@ -173,3 +173,45 @@ def test_cycle_timestamps_bracket_postgres_publication():
         payload = json.loads(json.dumps(asdict(result)))
         assert payload["cycle_started_at"] == result.cycle_started_at
         assert payload["postgres_published_at"] == result.postgres_published_at
+
+
+def test_partial_failure_after_delta_writes_allows_clean_recovery_on_same_version():
+    root = gold_cycle.PROJECT_ROOT / "data/lakehouse_real"
+
+    with ExitStack() as stack:
+        spark, silver, lines, stations, patches = cycle_setup(stack)
+        patches["publish_gold_dataframes"].side_effect = RuntimeError("PostgreSQL indisponible")
+
+        with pytest.raises(RuntimeError, match="PostgreSQL indisponible"):
+            gold_cycle.run_gold_cycle(spark, root, "sncf_real", silver_version=7)
+
+        lines.write.format.return_value.mode.return_value.save.assert_called_once()
+        stations.write.format.return_value.mode.return_value.save.assert_called_once()
+        for frame in (silver, lines, stations):
+            frame.unpersist.assert_called_once()
+
+    with ExitStack() as stack:
+        spark, silver, lines, stations, patches = cycle_setup(stack)
+        result = gold_cycle.run_gold_cycle(spark, root, "sncf_real", silver_version=7)
+
+        assert result.silver_version == 7
+        assert result.observation_count == 3
+        patches["publish_gold_dataframes"].assert_called_once_with(
+            lines=lines, stations=stations, lakehouse_root=root, target_schema="sncf_real"
+        )
+
+
+def test_partial_failure_between_gold_delta_writes_blocks_postgres_publication():
+    root = gold_cycle.PROJECT_ROOT / "data/lakehouse_real"
+
+    with ExitStack() as stack:
+        spark, silver, lines, stations, patches = cycle_setup(stack)
+        stations.write.format.return_value.mode.return_value.save.side_effect = OSError("disk full")
+
+        with pytest.raises(OSError, match="disk full"):
+            gold_cycle.run_gold_cycle(spark, root, "sncf_real", silver_version=7)
+
+        lines.write.format.return_value.mode.return_value.save.assert_called_once()
+        patches["publish_gold_dataframes"].assert_not_called()
+        for frame in (silver, lines, stations):
+            frame.unpersist.assert_called_once()

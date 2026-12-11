@@ -80,14 +80,24 @@ def inspect_batches(collection_root, batch_id=None):
         state = registry.get(identifier)
         validate_context(root, state)
         metadata = state["metadata"]
-        batches.append({
+        receipt_path = registry.directory / "receipts" / f"{identifier}.json"
+        partial_path = receipt_path.with_name(receipt_path.name + ".partial")
+        log_path = receipt_path.with_suffix(".log")
+        item = {
             "batch_id": identifier,
             "status": state["status"],
+            "attempts": state["attempts"],
             "event_count": metadata["event_count"],
             "published_at": metadata["published_at"],
             "topic": metadata["topic"],
             "bootstrap_servers": metadata["bootstrap_servers"],
-        })
+            "receipt_exists": receipt_path.is_file(),
+            "partial_receipt_exists": partial_path.is_file(),
+            "log_exists": log_path.is_file(),
+        }
+        if "last_error" in state:
+            item["last_error"] = state["last_error"]
+        batches.append(item)
     counts = Counter(item["status"] for item in batches)
     return {
         "mode": "inspect", "kafka_send_performed": False,

@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 15
 
     env:
-      PYTHONPATH: ${{ github.workspace }}/spark/src
+      PYTHONPATH: ${{ github.workspace }}/spark/src:${{ github.workspace }}/scripts
       PYSPARK_PYTHON: python
       SPARK_LOCAL_IP: 127.0.0.1
       TZ: UTC

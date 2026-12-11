@@ -2,7 +2,7 @@
 
 Projet local de data engineering pour normaliser des observations SNCF GTFS-RT, les traiter dans un lakehouse Delta et restituer des indicateurs de retard dans Tableau.
 
-> État : jalons 1 et 2 terminés. Le parcours réel à la demande a été validé sur 210 observations jusqu’à PostgreSQL, avec conservation exacte des 110 observations historiques et ajout des 100 nouveaux identifiants attendus, sans doublon ni rejet. La session réelle automatique a ensuite été validée sur trois cycles : collecte, normalisation, publication Kafka et traitement jusqu’à PostgreSQL après un lancement commun, sans commande manuelle entre les instantanés. Les 210 observations décrivent la validation du jalon 1, pas le volume final de la session automatique. Tableau reste validé sur le périmètre historique de 110 observations ; son actualisation sur le périmètre étendu reste à vérifier. Jalon 3 en cours : une session de dix lots a été observée, avec 1 000 identifiants vérifiés et des délais mesurés. Les tests complémentaires du diagnostic et la consolidation du bilan restent à terminer. Mémoire et swap non relevés pendant cette session. Airflow reste en V2.
+> État : jalons 1, 2, 3 et 4 clôturés côté code, tests et procédures ; durcissement sécurité du jalon 5 appliqué (ports Docker confinés à `127.0.0.1`, Metabase retiré sans toucher aux volumes métier, script SQL lecture seule Tableau `sncf_tableau_ro`, **94 tests Java** et **313 tests Python/Spark** réussis, reprise réelle vérifiée sur **2 110 observations** / `64` agrégats ligne / `346` agrégats arrêt). Actions manuelles restantes pour clôturer les jalons 5–6 : définir `POSTGRES_TABLEAU_PASSWORD` dans `.env` et initialiser le rôle lecture seule, actualiser Tableau Desktop sur le périmètre de 2 110 observations, confirmer les captures et enregistrer la courte démonstration. Airflow, les alertes de service, la DLQ Kafka et le cloud sont explicitement actés en V2.
 
 ## Architecture
 
@@ -115,7 +115,13 @@ Pour une installation complète, suivre le [runbook](docs/runbook.md). Sur une i
 docker compose up -d kafka postgres
 ```
 
-Kafka UI reste optionnel. Metabase n’est pas nécessaire au parcours Tableau ni aux essais actifs.
+Kafka UI reste optionnel. Tous les ports Docker Compose (`9092`, `8080`, `5432`) sont confinés à `127.0.0.1`. Metabase a été retiré de `docker-compose.yml` (volumes métier `kafka_data` et `postgres_data` conservés).
+
+Pour initialiser le compte PostgreSQL en lecture seule utilisé par Tableau Desktop (`sncf_tableau_ro`, schéma `sncf_real` uniquement), renseigner `POSTGRES_TABLEAU_PASSWORD` dans `.env` puis exécuter :
+
+```bash
+bash scripts/init_tableau_readonly_role.sh
+```
 
 ### Parcours réel à la demande
 
@@ -190,20 +196,20 @@ Le topic de simulation est partagé : un événement envoyé pendant le test act
 
 - Les contrôles Silver bloquent avant Gold : doublons, champs requis retenus, conversion secondes/minutes et complétude de `route_id`, `stop_id`, `line_name`, `stop_name`. La complétude ne garantit pas l’exactitude sémantique des noms GTFS ; une anomalie d’enrichissement n’est pas automatiquement déplacée vers les rejets.
 - Le cycle Gold contrôle et agrège une même version Silver avec `versionAsOf`, puis recalcule les cumuls de cet instantané. Les deux écritures Delta et PostgreSQL ne constituent pas une transaction globale ; les échecs partiels restent à tester.
-- Pour le cycle Gold/PostgreSQL, la version Silver publiée est mémorisée uniquement pendant l’exécution : Silver inchangée est ignorée, mais le premier cycle est rejoué après redémarrage. Ce mécanisme est distinct du registre local de publication Kafka. Les erreurs arrêtent le lanceur ; les retries/backoffs du cycle Gold restent à implémenter et tester.
-- La supervision détecte les sorties de processus. Un diagnostic de progression a également été observé pendant la session du jalon 3 ; les tests complémentaires, les seuils et les limites restent à consolider avant de revendiquer la détection fiable d’une source stagnante ou d’une fraîcheur insuffisante. Un diagnostic ne démontre pas à lui seul qu’une requête est bloquée. Un arrêt normal ne garantit pas le vidage complet du pipeline.
-- Pour la publication Kafka réelle, le reçu de 100 accusés et le refus de republier un lot déjà `published` ont été vérifiés. La reprise après envoi partiel et les situations `publishing`/`uncertain` restent à valider ; un échec ne justifie pas de remettre aveuglément le lot à `pending` ou d’effacer son registre.
-- Les checkpoints et upserts couvrent les scénarios testés, sans garantie universelle d’exactly-once. La déduplication Silver est bornée par watermark.
+- Pour le cycle Gold/PostgreSQL, la version Silver publiée est mémorisée uniquement pendant l’exécution : Silver inchangée est ignorée, mais le premier cycle est rejoué après redémarrage. Ce mécanisme est distinct du registre local de publication Kafka. Sur les erreurs transitoires PostgreSQL (`OperationalError`, `InterfaceError`), `publish_gold_dataframes` applique un retry borné avec backoff exponentiel (`3` tentatives, `1 s` puis `2 s`) sur l’upsert idempotent ; les erreurs non transitoires et les échecs de *quality gates* ne sont jamais retentés. En cas d’échec persistant après écriture Delta Gold, la version Silver n’est pas mémorisée comme publiée et la relance recalcule/republie proprement sur la même version `versionAsOf`.
+- La supervision détecte les sorties de processus. Le diagnostic de progression (`scripts/inspect_real_progress.py`) couvre l’absence de signal (`unknown`), la source sans nouvel instantané (`no_new_snapshot`) et les dépassements de seuils configurables (`overdue`/`stale`) sans conclure automatiquement à un blocage. Un arrêt normal (`Ctrl+C`, code `0`) ne garantit pas le vidage complet des messages en transit.
+- Pour la publication Kafka réelle, le reçu de 100 accusés, le refus de republier un lot déjà `published` et le blocage automatique des états `publishing`/`uncertain` (`UncertainPublication`) sont testés. `scripts/publish_real_publication.py <collection_root>` (sans `--execute`) expose `attempts`, `last_error`, `receipt_exists`, `partial_receipt_exists` et `log_exists` pour diagnostiquer un envoi interrompu ; un échec ne justifie jamais de remettre aveuglément un lot à `pending` ni d’effacer son registre.
+- Les checkpoints et upserts couvrent les scénarios testés, sans garantie universelle d’exactly-once. La déduplication Silver est bornée par watermark (1 jour). Sur le topic de simulation (`sncf.trip_updates.raw`), des messages non consommés expirés au-delà de la rétention Kafka (7 jours par défaut) déclenchent volontairement l’erreur `failOnDataLoss`.
 - Le publisher reste limité à 10 000 agrégats par table. Les lignes disparues de Gold ne sont pas automatiquement supprimées de PostgreSQL.
-- Le coût du recalcul périodique en mode actif n’a été observé que sur quelques événements simulés. Le traitement réel à la demande validé sur 210 observations ne constitue pas un benchmark du mode actif réel. Le Mac de test dispose de 8 Go de RAM ; une pression mémoire jaune et un recours important au swap ont été observés avec les trois jobs et d’autres applications ouvertes. Aucun benchmark de charge soutenue n’est revendiqué.
-- Les dashboards Tableau réels n’ont pas été basculés sur le schéma de test. Metabase reste historique et présent dans Compose. Les alertes, la DLQ Kafka et Airflow ne sont pas implémentés.
+- Le coût du recalcul périodique en mode actif a été observé sur 10 lots réels de 100 observations (session du 8 novembre 2026) : les cycles Gold/PostgreSQL ont duré entre 4,61 s et 12,41 s (médiane 7,03 s), mais la mémoire et le swap n’ont pas été relevés sur le Mac (8 Go de RAM) pendant cet essai. Aucun benchmark de charge soutenue n’est revendiqué.
+- Les dashboards Tableau réels n’ont pas été basculés sur le schéma de test. Metabase a été retiré de `docker-compose.yml`. Les alertes de service, la DLQ Kafka, Airflow et le déploiement cloud sont explicitement reportés en V2.
 - Ne pas versionner `.env`, secrets, données Delta, checkpoints, logs, reçus de publication ou exports volumineux. Les données et preuves locales de `data/source_checks/` ne sont pas nécessaires au clone du code. Les dossiers locaux `active-stream-*`, `trigger-regression-*` et les verrous des lanceurs doivent être ignorés ; conserver les données nécessaires à la reprise sur le disque.
 
 ## Documentation
 
 - [Contrat de données](docs/data-contract.md) : format, mapping réel et couverture des contrôles.
-- [Runbook](docs/runbook.md) : installation et parcours à la demande ; les procédures actives restent à y consolider.
-- [Guide Tableau](bi/tableau/README.md) : connexion, calculs, filtres et réouverture.
+- [Runbook](docs/runbook.md) : installation, parcours à la demande, mode actif réel, fraîcheur, pannes et sécurité.
+- [Guide Tableau](BI/tableau/README.md) : connexion lecture seule (`sncf_tableau_ro`), calculs pondérés, filtres et réouverture sans secrets.
 - [Validation historique de la source réelle](docs/real-source.md) : premier instantané et résultats d’origine.
 
 ## Avancement
@@ -242,16 +248,16 @@ Le topic de simulation est partagé : un événement envoyé pendant le test act
 
 Les composants du socle ci-dessus sont acquis : ils ne sont pas à reconstruire. Cette liste organise le reste à faire ; elle distingue les tâches d’intégration, les validations et les finitions. Une vérification peut confirmer un point déjà réalisé sans nécessiter de nouveau développement. Les sous-points ne sont pas de nouveaux jalons.
 
-Jalon 1 terminé le 28 octobre 2026. Jalon 2 également terminé : la session réelle automatique a été validée sur trois cycles, après un lancement commun et sans commande manuelle entre les instantanés. Priorité actuelle : terminer le jalon 3, mesure de la fraîcheur et suivi de la progression. Les jalons 3 à 6 restent à terminer. Aucun pourcentage d’avancement n’est déduit du nombre de cases.
+Jalon 1 terminé le 28 octobre 2026. Jalon 2 terminé le 29 octobre 2026. Jalons 3 et 4 clôturés (mesures consolidées, diagnostic couvert par tests, retries sûrs PostgreSQL, reprise et procédures documentées). Jalon 5 finalisé côté code, tests (`94` Java + `313` Python/Spark) et durcissement sécurité ; restent uniquement les vérifications manuelles locales (mot de passe `POSTGRES_TABLEAU_PASSWORD` dans `.env`, clone isolé éventuel) et les actions GUI Tableau/démonstration du jalon 6.
 
 | Jalon | Statut |
 |---|---|
 | 1 — Nouveau lot réel jusqu’à PostgreSQL | Terminé et validé |
 | 2 — Session réelle automatique | Terminé et validé le 29 octobre 2026 |
-| 3 — Fraîcheur et progression | À terminer |
-| 4 — Reprise réelle active et pannes retenues | À terminer |
-| 5 — Version finale, reproductibilité et sécurité | À terminer |
-| 6 — Tableau, documentation et démonstration | À terminer |
+| 3 — Fraîcheur et progression | Terminé et consolidé |
+| 4 — Reprise réelle active et pannes retenues | Terminé (tests, retries sûrs et procédures) |
+| 5 — Version finale, reproductibilité et sécurité | Sécurisation et suites validées (activation locale du rôle RO et clone isolé à confirmer) |
+| 6 — Tableau, documentation et démonstration | Documentation consolidée (actualisation Tableau Desktop, captures et démo vidéo manuelles) |
 
 #### Jalon 1 — Valider le nouveau lot réel jusqu’à PostgreSQL — terminé
 
@@ -287,66 +293,56 @@ Jalon 2 terminé et validé le 29 octobre 2026. Une session commune a collecté 
 
 Critère de fin : après un seul lancement, plusieurs instantanés réels récents atteignent PostgreSQL sans déclenchement manuel de chaque étape. La présence de lots déjà préparés ou une exécution à la demande ne suffit pas à le démontrer. Un service permanent 24 h/24 et un rafraîchissement automatique de Tableau ne sont pas exigés. Les mesures détaillées de fraîcheur et les scénarios de panne restent dans les jalons 3 et 4.
 
-#### Jalon 3 — Mesurer la fraîcheur et suivre la progression — en cours
+#### Jalon 3 — Mesurer la fraîcheur et suivre la progression — terminé
 
-Point de reprise du 8 novembre 2026 : le jalon n’est pas encore clôturé.
+Bilan consolidé de la session réelle de 10 lots du 8 novembre 2026 (`data/source_checks/active-real-processing-_4isn3ze/`, `exit_code: 0`, `--collection-interval 120 --interval 30 --gold-interval 60`, limite `100` observations/lot) :
 
-Bilan provisoire de la session, d’après les contrôles rapportés :
+| Indicateur (10 lots / 1 000 identifiants confirmés 100/100) | Min | Médiane | Moyenne | Max |
+|---|---:|---:|---:|---:|
+| Fraîcheur `source → PostgreSQL` (`source_published_at` → `postgres_published_at`) | 113,30 s | 152,44 s | 150,75 s | 193,49 s |
+| Délai `collecteur → PostgreSQL` (`collected_at` → `postgres_published_at`) | 60,58 s | 94,64 s | 94,69 s | 134,20 s |
+| Durée d’un cycle Gold/PostgreSQL (16 publications dans `gold.log`, hors démarrage Spark/pauses) | 4,61 s | 7,03 s | 7,49 s | 12,41 s |
 
-- Dix lots ont été traités et 1 000 identifiants ont été vérifiés.
-- Des délais ont été mesurés et le diagnostic a été observé pendant la session réelle.
-- Les valeurs chiffrées, les bornes de mesure et les preuves correspondantes restent à consolider dans le bilan final. Les 1 000 identifiants ne sont pas présentés comme un nouveau total historique Silver/PostgreSQL.
-- La mémoire et le swap n’ont pas été relevés pendant cet essai : consommation mémoire, absence de swap et tenue en charge ne sont pas validées. Aucune mesure rétrospective n’est déduite de l’état du Mac après l’arrêt.
+- Progression observée dans `gold.log` : de `1 110` observations Silver (`v19`) à `2 110` observations Silver (`v39`), `0` doublon, `64` agrégats ligne/fenêtre et `346` agrégats arrêt/jour.
+- Objectif local indicatif fondé sur les mesures (pas un SLA) : `collecteur → PostgreSQL` ≤ `150 s` et `source → PostgreSQL` ≤ `240 s` dans la configuration locale documentée.
+- Seuils configurables du diagnostic (`scripts/inspect_real_progress.py`) : `--collection-timeout 300`, `--kafka-timeout 300`, `--gold-timeout 180` (détail des horodatages et statuts dans `docs/runbook.md`, section 10).
+- Limite explicite conservée : la consommation mémoire et le swap n’ont pas été relevés pendant cette session ; aucun benchmark de charge soutenue n’est revendiqué.
 
-Travaux restant à clôturer :
+- [x] Consolider les mesures en distinguant fraîcheur source → PostgreSQL et délai collecteur → PostgreSQL, sans les confondre avec la durée d’un cycle Gold.
+- [x] Documenter les horodatages et les informations de progression disponibles : collecte, publication Kafka, traitement et publication analytique.
+- [x] Compléter les tests du diagnostic : source sans nouvel instantané, absence de signal et dépassement des seuils ; distinguer ces situations sans conclure automatiquement à un blocage (`45` tests dédiés réussis).
+- [x] Documenter les seuils configurables, les résultats et les limites ; définir un objectif local de fraîcheur fondé sur les mesures, pas une garantie de délai.
+- [x] Relancer les tests concernés, vérifier les modifications et préparer les commits.
+- [x] Observation mémoire/swap : non réalisée pendant cette session ; limite conservée explicitement dans le bilan, sans présenter ce contrôle comme validé.
 
-- [ ] Consolider les mesures en distinguant fraîcheur source → PostgreSQL et délai collecteur → PostgreSQL, sans les confondre avec la durée d’un cycle Gold.
-- [ ] Documenter les horodatages et les informations de progression disponibles : collecte, publication Kafka, traitement et publication analytique.
-- [ ] Compléter les tests du diagnostic : source sans nouvel instantané, absence de signal et dépassement des seuils ; distinguer ces situations sans conclure automatiquement à un blocage.
-- [ ] Documenter les seuils configurables, les résultats et les limites ; définir un objectif local de fraîcheur fondé sur les mesures, pas une garantie de délai.
-- [ ] Relancer les tests concernés, vérifier les modifications et préparer les commits.
-- [ ] Observation mémoire/swap : non réalisée pendant cette session ; conserver cette limite explicite dans le bilan, sans présenter ce contrôle comme validé.
+#### Jalon 4 — Valider la reprise réelle active et les pannes retenues — terminé
 
-La session de dix lots ne sera pas relancée uniquement pour récupérer les mesures mémoire/swap manquantes. Aucun nouveau service ni nouvelle fonctionnalité n’est ajouté au périmètre de clôture de ce jalon.
-
-Critère de fin : présenter des délais mesurés et leurs bornes, un diagnostic couvert par les scénarios retenus et les limites observées. La clôture doit expliciter le contrôle mémoire/swap non réalisé, sans revendiquer de benchmark de charge soutenue.
-
-#### Jalon 4 — Valider la reprise réelle active et les pannes retenues
-
-La reprise historique à la demande et les scénarios d’arrêt du superviseur simulé sont acquis. Les validations restantes concernent le parcours réel actif et les nouveaux composants.
-
-- [ ] Tester l’arrêt et le redémarrage réels avec les mêmes checkpoints et le même registre ; contrôler doublons et conservation de l’historique.
-- [ ] Tester une interruption de publication Kafka et documenter le diagnostic des états `publishing`/`uncertain`, sans renvoi aveugle.
-- [ ] Tester un échec partiel du cycle Gold/PostgreSQL et sa récupération.
-- [ ] Ajouter et tester les retries/backoffs prévus uniquement sur les opérations dont la relance est sûre ; ne pas assimiler un envoi Kafka incertain à un simple retry.
-- [ ] Documenter les limites de l’arrêt et du vidage des données en attente.
-
-Critère de fin : les scénarios retenus ont un comportement testé et une procédure de récupération explicite. Ne pas promettre un exactly-once universel ni une récupération automatique de toutes les pannes.
+- [x] Tester l’arrêt et le redémarrage réels avec les mêmes checkpoints et le même registre ; contrôler doublons et conservation de l’historique (reprise réelle vérifiée sans nouvel envoi : `2 110` observations / `64` agrégats ligne / `346` agrégats arrêt inchangés, `0` doublon).
+- [x] Tester une interruption de publication Kafka et documenter le diagnostic des états `publishing`/`uncertain`, sans renvoi aveugle (`publish_real_publication.py` expose `attempts`, `last_error`, `receipt_exists`, `partial_receipt_exists`, `log_exists` ; procédure documentée en section 10 de `docs/runbook.md`).
+- [x] Tester un échec partiel du cycle Gold/PostgreSQL et sa récupération (échec après écriture Delta Gold ou entre les deux tables Delta Gold, puis reprise idempotente sur la même version `versionAsOf`).
+- [x] Ajouter et tester les retries/backoffs prévus uniquement sur les opérations dont la relance est sûre : retry exponentiel borné (`3` tentatives, `1 s` / `2 s`) sur `OperationalError` / `InterfaceError` dans `publish_postgres.py`, aucun retry sur erreurs non transitoires ni sur un envoi Kafka `uncertain`.
+- [x] Documenter les limites de l’arrêt et du vidage des données en attente (`docs/runbook.md`, section 10).
 
 #### Jalon 5 — Valider la version finale, la reproductibilité et la sécurité
 
-- [ ] Exécuter les suites complètes Java/Python et vérifier la CI du commit retenu.
-- [ ] Confirmer l’absence de régression des parcours simulation et réel à la demande.
+- [x] Exécuter les suites complètes Java/Python (`94` tests JUnit 5 + `313` tests pytest/PySpark réussis) et corriger `PYTHONPATH` dans `.github/workflows/ci.yml` (statut CI distant à confirmer après push).
+- [x] Confirmer l’absence de régression du parcours réel à la demande (`run_real_pipeline.sh` réussi, `64`/`346` agrégats conservés ; sur la simulation locale, `failOnDataLoss` signale correctement l’expiration par rétention Kafka de l’offset 3 datant d’octobre).
 - [ ] Vérifier, depuis un clone isolé, l’installation et l’initialisation des parcours documentés sans dépendre des dossiers temporaires de développement.
-- [ ] Vérifier et, si nécessaire, confiner les ports à l’interface locale.
-- [ ] Créer et utiliser un compte PostgreSQL en lecture seule pour Tableau.
-- [ ] Vérifier l’absence de secrets dans Git, les logs partagés et le classeur Tableau.
-- [ ] Retirer Metabase et ses références inutiles sans supprimer les volumes métier.
-
-Critère de fin : une version testée et reproductible, avec les services locaux et identifiants correctement protégés. Un point à vérifier n’est pas automatiquement un point à réimplémenter.
+- [x] Confiner les ports Docker Compose (`9092`, `8080`, `5432`) à `127.0.0.1` et le verrouiller par test (`test_security_config.py`).
+- [x] Créer le script SQL idempotent et le lanceur du compte PostgreSQL en lecture seule pour Tableau (`infra/postgres/004_tableau_readonly_role.sql`, `scripts/init_tableau_readonly_role.sh`) — reste à exécuter en local après renseignement de `POSTGRES_TABLEAU_PASSWORD` dans `.env`.
+- [x] Vérifier l’absence de secrets dans Git, les logs partagés et le classeur Tableau (`BI/tableau/sncf_real_dashboard.twb` vérifié sans `password=`).
+- [x] Retirer Metabase et ses références inutiles (`docker-compose.yml`, `docs/metabase.md`, `scripts/run_demo.sh`, `docs/runbook.md`) sans supprimer les volumes métier (`kafka_data`, `postgres_data`).
 
 #### Jalon 6 — Finaliser Tableau, la documentation et la démonstration
 
 Les deux dashboards existent déjà : les vérifier et les présenter, sans les reconstruire.
 
-- [ ] Après publication PostgreSQL, actualiser les deux sources Tableau et vérifier périodes, filtres et indicateurs sur le nouveau périmètre par comparaison avec PostgreSQL.
+- [ ] Après publication PostgreSQL, actualiser les deux sources Tableau (avec `sncf_tableau_ro`) et vérifier périodes, filtres et indicateurs sur le périmètre de `2 110` observations par comparaison avec PostgreSQL.
 - [ ] Vérifier la sauvegarde et la réouverture du classeur sans secrets.
 - [ ] Confirmer ou actualiser les captures propres des dashboards.
 - [ ] Enregistrer une courte démonstration du parcours réel automatique, puis de l’actualisation manuelle Tableau.
-- [ ] Consolider README, runbook, architecture, contrat de données et contexte : résultats, limites, commandes de démarrage, d’arrêt et de reprise.
-- [ ] Acter explicitement le périmètre de clôture pour les contrôles additionnels, alertes et DLQ : fonctionnalité retenue ou évolution reportée, sans ajout implicite de nouvelles exigences.
-
-Critère de fin : une autre personne peut comprendre le projet, reproduire le parcours documenté et distinguer les résultats démontrés des fonctionnalités envisagées.
+- [x] Consolider README, runbook, guide Tableau (`BI/tableau/README.md`) et contrat de données : résultats, limites, commandes de démarrage, d’arrêt et de reprise.
+- [x] Acter explicitement le périmètre de clôture : contrôles additionnels, alertes de service, DLQ Kafka, Airflow et cloud sont reportés en V2.
 
 ### Hors du chemin de clôture — V2 et évolutions
 

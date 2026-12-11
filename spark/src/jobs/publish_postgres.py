@@ -1,4 +1,6 @@
+import math
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +24,12 @@ LAKEHOUSE_ROOT = Path(
 
 GOLD_ROOT = LAKEHOUSE_ROOT / "gold"
 MAX_ROWS_PER_TABLE = 10_000
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_INITIAL_BACKOFF_SECONDS = 1.0
+TRANSIENT_POSTGRES_ERRORS = (
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+)
 
 
 LINE_UPSERT = """
@@ -71,7 +79,21 @@ def publish_gold_dataframes(
     stations: DataFrame,
     lakehouse_root: Path,
     target_schema: str,
+    *,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    initial_backoff_seconds: float = DEFAULT_INITIAL_BACKOFF_SECONDS,
+    sleeper=time.sleep,
 ) -> tuple[int, int]:
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError("max_attempts doit être un entier strictement positif.")
+    if (
+        isinstance(initial_backoff_seconds, bool)
+        or not isinstance(initial_backoff_seconds, (int, float))
+        or not math.isfinite(initial_backoff_seconds)
+        or initial_backoff_seconds < 0
+    ):
+        raise ValueError("initial_backoff_seconds doit être un nombre fini positif ou nul.")
+
     validate_postgres_target(
         lakehouse_root=lakehouse_root,
         target_schema=target_schema,
@@ -119,36 +141,48 @@ def publish_gold_dataframes(
         )
     ]
 
-    with psycopg.connect(
-        host=os.getenv("POSTGRES_HOST", "localhost"),
-        port=int(os.getenv("POSTGRES_PORT", "5432")),
-        dbname=os.environ["POSTGRES_DB"],
-        user=os.environ["POSTGRES_USER"],
-        password=os.environ["POSTGRES_PASSWORD"],
-    ) as connection:
-        with connection.cursor() as cursor:
-            cursor.executemany(
-                sql.SQL(LINE_UPSERT).format(
-                    table=sql.Identifier(
-                        target_schema,
-                        "gold_delay_by_line_15min",
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with psycopg.connect(
+                host=os.getenv("POSTGRES_HOST", "localhost"),
+                port=int(os.getenv("POSTGRES_PORT", "5432")),
+                dbname=os.environ["POSTGRES_DB"],
+                user=os.environ["POSTGRES_USER"],
+                password=os.environ["POSTGRES_PASSWORD"],
+            ) as connection:
+                with connection.cursor() as cursor:
+                    cursor.executemany(
+                        sql.SQL(LINE_UPSERT).format(
+                            table=sql.Identifier(
+                                target_schema,
+                                "gold_delay_by_line_15min",
+                            )
+                        ),
+                        line_rows,
                     )
-                ),
-                line_rows,
-            )
 
-            cursor.executemany(
-                sql.SQL(STATION_UPSERT).format(
-                    table=sql.Identifier(
-                        target_schema,
-                        "gold_station_delay_daily",
+                    cursor.executemany(
+                        sql.SQL(STATION_UPSERT).format(
+                            table=sql.Identifier(
+                                target_schema,
+                                "gold_station_delay_daily",
+                            )
+                        ),
+                        station_rows,
                     )
-                ),
-                station_rows,
+            return len(line_rows), len(station_rows)
+        except TRANSIENT_POSTGRES_ERRORS as error:
+            if attempt >= max_attempts:
+                raise
+            delay = initial_backoff_seconds * (2 ** (attempt - 1))
+            print(
+                f"Publication PostgreSQL échouée (tentative {attempt}/{max_attempts}) : "
+                f"{type(error).__name__}. Nouvelle tentative dans {delay:.1f}s.",
+                flush=True,
             )
+            sleeper(delay)
 
-
-    return len(line_rows), len(station_rows)
+    raise RuntimeError("Publication PostgreSQL interrompue sans résultat.")
 
 
 def main() -> None:

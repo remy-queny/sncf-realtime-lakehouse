@@ -10,9 +10,9 @@ Producteur Java / simulateur Python / export SNCF normalisé
     → Tableau Desktop sur le Mac pour le parcours réel
 ```
 
-Metabase reste une restitution historique de simulation ; son service est encore présent dans Docker Compose. Tableau est une application locale, pas un service Docker.
+Tableau Desktop est une application locale sur le Mac, pas un service Docker. Metabase a été retiré de `docker-compose.yml` (les volumes métier `kafka_data` et `postgres_data` sont conservés). Tous les ports publiés par Docker Compose sont confinés à `127.0.0.1`.
 
-Bronze et Silver utilisent `availableNow=True` : ils traitent les données disponibles puis s’arrêtent. Gold est recalculé en batch, puis publié par upsert dans PostgreSQL. Les contrôles Silver s’exécutent avant Gold et la publication. Ni la collecte ni l’affichage Tableau ne sont actualisés automatiquement en continu.
+Deux modes coexistent : à la demande, Bronze et Silver utilisent `availableNow=True` (traitement borné puis arrêt) ; en mode actif, ils tournent en micro-batches supervisés (`run_active_real_pipeline.py`) avec collecte, normalisation, publication Kafka et cycles Gold/PostgreSQL périodiques (voir section 10). L’affichage Tableau reste actualisé manuellement.
 
 | Élément | Simulation | Réel |
 |---|---|---|
@@ -113,7 +113,7 @@ Consulter les logs :
 docker compose logs --tail=100 kafka postgres
 ```
 
-Attendre que Kafka et PostgreSQL répondent avant de poursuivre. Le démarrage de Metabase n’est pas requis pour le parcours Tableau. Un `docker compose up -d` sans liste de services démarre aussi Metabase tant qu’il figure dans Compose.
+Attendre que Kafka et PostgreSQL répondent avant de poursuivre. Tous les ports publiés (`9092`, `8080`, `5432`) sont confinés à `127.0.0.1`. Kafka UI reste optionnel : `docker compose up -d kafka postgres` suffit pour les parcours réels et actifs.
 
 ### Initialiser Kafka
 
@@ -186,6 +186,16 @@ docker compose exec -T postgres sh -c \
 
 Créer un topic absent ne restaure ni les messages perdus ni sa compatibilité avec un ancien checkpoint. Les données, les références et les checkpoints locaux ne sont pas fournis automatiquement par Git.
 
+#### Initialiser le compte PostgreSQL en lecture seule pour Tableau
+
+Renseigner `POSTGRES_TABLEAU_USER` (par défaut `sncf_tableau_ro`) et un mot de passe local `POSTGRES_TABLEAU_PASSWORD` dans `.env`, puis exécuter :
+
+```bash
+bash scripts/init_tableau_readonly_role.sh
+```
+
+Ce script applique `infra/postgres/004_tableau_readonly_role.sql` de manière idempotente : il crée/met à jour le rôle sans droits d’écriture (`NOSUPERUSER NOCREATEDB NOCREATEROLE`) avec `SELECT` uniquement sur `sncf_real.gold_delay_by_line_15min` et `sncf_real.gold_station_delay_daily`. Ne jamais utiliser le compte propriétaire `POSTGRES_USER` dans Tableau Desktop ni enregistrer de mot de passe dans `BI/tableau/sncf_real_dashboard.twb`.
+
 ## 3. Démonstration complète
 
 ### Simulation — produit un nouvel événement
@@ -207,7 +217,7 @@ Vérifier qu’aucun autre lancement du pipeline n’est actif. Depuis la racine
 
 Validation : accusé de réception `status=delivered`, connexion PostgreSQL réussie, contrôles Silver réussis et publication terminée. Les nombres de lignes publiées sont des nombres d’agrégats, pas directement des nombres d’observations.
 
-La restitution Metabase de simulation est historique. Les dashboards Tableau réels utilisent `sncf_real`, pas `public`.
+Les dashboards Tableau réels utilisent le schéma `sncf_real` (en lecture seule via `sncf_tableau_ro`), pas `public`.
 
 ### Réel — retraiter les données déjà publiées
 
@@ -798,17 +808,6 @@ SIMULATION_MODE=false is not implemented yet.
 
 Ce flag du producteur initial n’active pas le parcours réel. Celui-ci utilise des classes dédiées pour télécharger, normaliser et publier : `GtfsRealtimeHttpDownloader`, `GtfsRealtimeJsonExporter` et `RealJsonlProducer`, ainsi que les scripts de collecte et de traitement décrits en section 3.
 
-### Dashboard Metabase historique vide ou en erreur
-
-- Vérifier que PostgreSQL et Metabase sont démarrés.
-- Vérifier que les deux tables Gold contiennent des données.
-- Vérifier les filtres du dashboard.
-- Vérifier la connexion Metabase : hôte `postgres`, port `5432`.
-- Actualiser le dashboard après une publication réussie.
-
-Ne pas recréer automatiquement le compte ou le dashboard :
-commencer par vérifier la connexion et les données existantes.
-
 ### Référence réelle introuvable
 
 Vérifier le chemin fourni, puis les trois fichiers `routes.csv`, `stops.csv` et `manifest.json`. Un dossier de collecte comme `collection-eYyLYD` est un résultat local, pas un nom garanti dans chaque installation. Ne pas créer des fichiers vides pour contourner le précontrôle ; retrouver ou préparer les références du lot.
@@ -910,3 +909,100 @@ Ne pas recopier automatiquement :
 - Les captures d'un ancien test pour remplacer celles d'un nouveau test.
 
 Conserver les captures du clone comme preuves distinctes de validation.
+
+## 10. Mode actif réel (streaming), fraîcheur et pannes
+
+### Lancer et arrêter une session réelle active
+
+Précontrôle sans démarrer de job :
+
+```bash
+.venv/bin/python scripts/run_active_real_pipeline.py \
+  "$REFERENCE_DIR" \
+  --check-only
+```
+
+Lancement supervisé (Bronze, Silver, Gold/PostgreSQL + ingestion automatique optionnelle via `--ingestion-template`) :
+
+```bash
+.venv/bin/python scripts/run_active_real_pipeline.py \
+  "$REFERENCE_DIR" \
+  --execute \
+  --interval 30 \
+  --gold-interval 60 \
+  --stop-timeout 60 \
+  --ingestion-template "$COLLECTION_TEMPLATE_JSON" \
+  --collection-interval 120 \
+  --collection-cycles 3 \
+  --publication-limit 100
+```
+
+- **Arrêt coopératif** : `Ctrl+C` arrête les processus supervisés dans l’ordre inverse de démarrage (`ingestion`, `gold`, `silver`, `bronze`) avec un délai configurable (`--stop-timeout`, défaut 60 s). Une escalade forcée est signalée en code de sortie `1`.
+- **Limites de l’arrêt et du vidage** : un arrêt normal (`Ctrl+C`, code `0`) ne garantit pas le vidage complet des messages encore présents entre Kafka, Bronze, Silver et Gold au moment du signal. Les checkpoints Spark/Delta et le registre local permettent de reprendre le traitement des données en attente au redémarrage sans perte silencieuse ni doublon dans la fenêtre de watermark (1 jour).
+
+### Horodatages, fraîcheur et progression
+
+Événements JSON structurés émis dans les logs de session (`data/source_checks/active-real-processing-*/logs/`) :
+
+| Étape | Log | Événements / horodatages clés |
+|---|---|---|
+| Collecte SNCF | `ingestion.log` | `collection_started`, `collection_completed` (`timestamp`, `duration_seconds`, `new_snapshot_count`, `registered_snapshot_count`) + `publishedAt` / `collectedAt` dans `collection/registry/*.json` |
+| Publication Kafka | `ingestion.log` | `kafka_publication_started`, `kafka_publication_completed` (`timestamp`, `duration_seconds`, `published_batches`, `published_events`, `skipped_published_batches`) |
+| Traitement & Gold/PostgreSQL | `gold.log` | `gold_check_started`, `gold_check_completed` (`publication_performed`, `last_published_silver_version`), résultat de cycle (`silver_version`, `observation_count`, `duration_seconds`, `cycle_started_at`, `postgres_published_at`) |
+
+Inspecter la progression sans démarrer Spark :
+
+```bash
+.venv/bin/python scripts/inspect_real_progress.py \
+  data/source_checks/active-real-processing-<id> \
+  --collection-timeout 300 \
+  --kafka-timeout 300 \
+  --gold-timeout 180
+```
+
+Interprétation des statuts (ne pas conclure automatiquement à un blocage sur un seul signal) :
+
+- `running` / `waiting` : étape active dans les seuils.
+- `inactive` : session arrêtée ou ingestion finie (`session_completed`).
+- `unknown` : aucun signal observé dans le log pour cette étape (ne prouve ni la santé ni le blocage).
+- `overdue` : étape démarrée (`*_started`) sans achèvement au-delà du seuil configuré.
+- `stale` : étape terminée (`*_completed`) sans nouveau cycle au-delà du seuil configuré.
+- `last_collection_observation == "no_new_snapshot"` : la source SNCF n’a pas publié de nouvel instantané (`new_snapshot_count == 0`), situation normale à distinguer d’un blocage.
+
+Mesurer la fraîcheur d’une session arrêtée en code `0` :
+
+```bash
+.venv/bin/python scripts/measure_real_freshness.py \
+  data/source_checks/active-real-processing-<id>
+```
+
+Le script distingue :
+- **Fraîcheur `source → PostgreSQL`** (`source_published_at` SNCF → `postgres_published_at`),
+- **Délai `collecteur → PostgreSQL`** (`collected_at` local → `postgres_published_at`),
+- **Durée d’un cycle Gold/PostgreSQL** (`duration_seconds` dans `gold.log`, hors démarrage Spark et pauses).
+
+Résultats de référence (session de 10 lots du 8 novembre 2026, `active-real-processing-_4isn3ze`, `--collection-interval 120 --interval 30 --gold-interval 60`) :
+- `source → PostgreSQL` : min **113,30 s**, médiane **152,44 s**, moyenne **150,75 s**, max **193,49 s**.
+- `collecteur → PostgreSQL` : min **60,58 s**, médiane **94,64 s**, moyenne **94,69 s**, max **134,20 s**.
+- Durée d’un cycle Gold/PostgreSQL (16 publications) : min **4,61 s**, médiane **7,03 s**, moyenne **7,49 s**, max **12,41 s**.
+- Objectif local indicatif (pas un SLA) : `collecteur → PostgreSQL` ≤ **150 s** et `source → PostgreSQL` ≤ **240 s** dans cette configuration locale.
+- Limite explicite : la consommation mémoire et le swap n’ont pas été relevés pendant cette session de 10 lots.
+
+### Diagnostic des pannes retenues et récupération
+
+#### 1. Publication Kafka interrompue (`publishing` ou `uncertain`)
+
+Une interruption (`SIGINT`, erreur Java, reçu incomplet) pendant l’envoi Kafka place le lot à `uncertain` (ou le laisse à `publishing` en cas de perte brutale du processus) et bloque tout nouvel envoi automatique (`UncertainPublication`). **Ne jamais remettre un lot à `pending` ni supprimer le registre pour forcer un renvoi.**
+
+1. Inspecter sans envoyer :
+   ```bash
+   .venv/bin/python scripts/publish_real_publication.py <collection_root>
+   ```
+   Vérifier `status`, `attempts`, `last_error`, `receipt_exists`, `partial_receipt_exists` et `log_exists`.
+2. Consulter le journal producteur (`publication/receipts/<batch_id>.log`) et l’offset de fin du topic Kafka `sncf.trip_updates.real.raw` pour déterminer quels `event_id` ont été effectivement reçus par le broker.
+3. Si les événements sont déjà dans Kafka, laisser Bronze/Silver les traiter (la déduplication Silver couvre les doublons dans la fenêtre de watermark d’1 jour) plutôt que de republier aveuglément.
+
+#### 2. Échec transitoire ou partiel du cycle Gold / PostgreSQL
+
+- **Erreurs transitoires PostgreSQL** (`OperationalError`, `InterfaceError`) : `publish_gold_dataframes` applique un retry sûr avec backoff exponentiel borné (`3` tentatives, pauses `1 s` puis `2 s`) sur la transaction d’upsert idempotente (`INSERT ... ON CONFLICT DO UPDATE`), sans relire Spark. Les erreurs non transitoires (`ProgrammingError`, `ValueError`, échecs de *quality gates* Silver) ne sont jamais retentées.
+- **Échec persistant après écriture Delta Gold** : Delta et PostgreSQL ne forment pas une transaction globale. En cas d’échec final de la publication PostgreSQL, `run_refresh_loop` ne mémorise pas la version Silver comme publiée ; après rétablissement de PostgreSQL, la relance recalcule/réécrit Delta Gold et ré-exécute l’upsert transactionnel PostgreSQL à partir de la même version Silver (`versionAsOf`), rétablissant la cohérence des deux tables.

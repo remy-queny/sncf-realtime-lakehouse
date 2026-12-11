@@ -21,4 +21,4 @@ echo "=== Traitement et publication ==="
 bash "$PROJECT_ROOT/scripts/run_pipeline.sh"
 
 echo "=== Démonstration terminée ==="
-echo "Actualise le dashboard Metabase pour consulter les résultats."
+echo "Consulter les agrégats publiés dans PostgreSQL (schéma public) ou via scripts/snapshot_resume_state.py --mode simulation."

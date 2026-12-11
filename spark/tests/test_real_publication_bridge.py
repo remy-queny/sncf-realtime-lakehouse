@@ -204,3 +204,36 @@ def test_missing_registry_does_not_create_directories(tmp_path):
     with pytest.raises(ValueError, match="Registre de publication absent"):
         bridge.inspect_batches(root)
     assert not root.exists()
+
+
+def test_inspection_exposes_diagnostic_fields_for_uncertain_batch(setup):
+    root, registry, state, manifest = setup
+    receipts = root / "publication/receipts"
+    receipts.mkdir()
+    partial = receipts / f"{state['batch_id']}.json.partial"
+    log_file = receipts / f"{state['batch_id']}.log"
+
+    def factory(receipt_path, log_path):
+        def sender(metadata):
+            partial.write_text('{"partial": true', encoding="utf-8")
+            log_path.write_text("interrupted during send\n", encoding="utf-8")
+            raise bridge.StopRequested(signal.SIGINT)
+        return sender
+
+    with pytest.raises(bridge.StopRequested):
+        bridge.publish_one(root, state["batch_id"], ROOT, factory)
+
+    before = registry.path(state["batch_id"]).read_bytes()
+    report = bridge.inspect_batches(root)
+
+    assert report["uncertain_batches"] == 1
+    assert report["kafka_send_performed"] is False
+    assert registry.path(state["batch_id"]).read_bytes() == before
+    batch = report["batches"][0]
+    assert batch["status"] == "uncertain"
+    assert batch["attempts"] == 1
+    assert batch["receipt_exists"] is False
+    assert batch["partial_receipt_exists"] is True
+    assert batch["log_exists"] is True
+    assert batch["last_error"]["type"] == "StopRequested"
+    assert log_file.is_file()
